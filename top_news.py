@@ -1,52 +1,27 @@
 from __future__ import annotations
 
 import argparse
-import email.utils
 import html
 import ipaddress
 import json
-import math
 import re
 import sys
 import urllib.error
 import urllib.request
-import xml.etree.ElementTree as ET
-from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from os import environ
 from typing import Sequence
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlencode, urlsplit
 
 
-DEFAULT_FEEDS = (
-    "https://feeds.bbci.co.uk/news/world/rss.xml",
-    "https://rss.dw.com/rdf/rss-en-all",
-    "https://www.france24.com/en/rss",
-    "https://www.aljazeera.com/xml/rss/all.xml",
-)
-MAX_FEED_BYTES = 5 * 1024 * 1024
 MAX_ARTICLE_BYTES = 2 * 1024 * 1024
 MAX_ARTICLE_CHARS = 10_000
 DEFAULT_MODEL = "gpt-4.1-mini"
-DEFAULT_OUTPUT = "weekly_news_summary.txt"
+DEFAULT_OUTPUT = "daily_news_summary.txt"
 ENV_FILE = Path(__file__).resolve().with_name(".env")
-STOP_WORDS = {
-    "about", "after", "amid", "and", "are", "around", "been", "before",
-    "being", "between", "breaking", "could", "during", "from", "have",
-    "into", "just", "more", "most", "over", "says", "said", "say",
-    "that", "their", "there", "these", "they", "this", "those", "today",
-    "told", "too", "under", "update", "updated", "video", "watch", "week",
-    "were", "what", "when", "where", "which", "while", "with", "would",
-    "year", "years", "your",
-}
-WEAK_MATCH_WORDS = {
-    "attack", "attacks", "dead", "gunmen", "injured", "kill", "killed",
-    "protest", "protests", "shooting", "shot", "student", "students",
-    "wounded",
-}
 
 
 def load_env_file(path: Path = ENV_FILE) -> None:
@@ -78,33 +53,6 @@ class Article:
     source: str
     published: datetime
     description: str = ""
-
-
-@dataclass
-class Topic:
-    articles: list[Article] = field(default_factory=list)
-
-    @property
-    def sources(self) -> set[str]:
-        return {article.source for article in self.articles}
-
-    @property
-    def latest(self) -> datetime:
-        return max(article.published for article in self.articles)
-
-
-def local_name(tag: str) -> str:
-    return tag.rsplit("}", 1)[-1].lower()
-
-
-def child_text(element: ET.Element, *names: str) -> str | None:
-    wanted = {name.lower() for name in names}
-    for child in element:
-        if local_name(child.tag) in wanted:
-            text = "".join(child.itertext()).strip()
-            if text:
-                return html.unescape(text)
-    return None
 
 
 class ArticleTextParser(HTMLParser):
@@ -260,153 +208,91 @@ def summarize_article(
 
 def parse_date(value: str) -> datetime | None:
     try:
-        parsed = email.utils.parsedate_to_datetime(value)
-    except (TypeError, ValueError, OverflowError):
-        try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            return None
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
 
 
-def parse_feed(data: bytes, feed_url: str) -> tuple[str, list[Article]]:
-    root = ET.fromstring(data)
-    channel = next(
-        (element for element in root.iter() if local_name(element.tag) == "channel"),
-        root,
+def parse_newsdata_article(item: object) -> Article | None:
+    if not isinstance(item, dict):
+        return None
+    title = item.get("title")
+    url = item.get("link")
+    published_value = item.get("pubDate")
+    if not all(isinstance(value, str) and value.strip() for value in (title, url, published_value)):
+        return None
+    published = parse_date(published_value)
+    if published is None:
+        return None
+    source = item.get("source_id") or item.get("source")
+    if not isinstance(source, str) or not source.strip():
+        source = urlsplit(url).hostname or "Unknown source"
+    description = item.get("description") or item.get("snippet") or ""
+    if not isinstance(description, str):
+        description = ""
+    return Article(
+        title=title.strip(),
+        url=url.strip(),
+        source=source.strip(),
+        published=published,
+        description=description.strip(),
     )
-    source = child_text(channel, "title") or urlsplit(feed_url).hostname or feed_url
-    articles: list[Article] = []
-
-    for item in root.iter():
-        if local_name(item.tag) not in {"item", "entry"}:
-            continue
-        title = child_text(item, "title")
-        url = child_text(item, "link")
-        description = child_text(item, "description", "summary", "encoded") or ""
-        description = extract_article_text(description) or html.unescape(
-            re.sub(r"<[^>]+>", " ", description)
-        )
-        if not url:
-            link_element = next(
-                (
-                    child for child in item
-                    if local_name(child.tag) == "link" and child.get("href")
-                ),
-                None,
-            )
-            if link_element is not None:
-                url = link_element.get("href")
-        date_text = child_text(item, "pubdate", "published", "updated", "date")
-        published = parse_date(date_text) if date_text else None
-        if title and url and published:
-            articles.append(
-                Article(
-                    title=html.unescape(title),
-                    url=url.strip(),
-                    source=source,
-                    published=published,
-                    description=description,
-                )
-            )
-    return source, articles
 
 
-def fetch_feed(feed_url: str) -> tuple[str, list[Article]]:
-    request = urllib.request.Request(
-        feed_url,
-        headers={"User-Agent": "weekly-news-topics/1.0 (+RSS reader)"},
-    )
-    with urllib.request.urlopen(request, timeout=20) as response:
-        data = response.read(MAX_FEED_BYTES + 1)
-    if len(data) > MAX_FEED_BYTES:
-        raise ValueError(f"feed exceeds the {MAX_FEED_BYTES}-byte size limit")
-    return parse_feed(data, feed_url)
+def parse_newsdata_response(payload: object) -> list[Article]:
+    if not isinstance(payload, dict):
+        raise ValueError("NewsData.io response was not a JSON object")
+    results = payload.get("results")
+    if not isinstance(results, list):
+        message = payload.get("message")
+        if isinstance(message, str) and message:
+            raise ValueError(f"NewsData.io response error: {message}")
+        raise ValueError("NewsData.io response did not contain an article list")
 
-
-def normalized_url(url: str) -> str:
-    parsed = urlsplit(url)
-    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip("/"), "", ""))
-
-
-def title_tokens(title: str) -> set[str]:
-    normalized = title.lower().replace("u.s.", "united states").replace("u.k.", "united kingdom")
-    return {
-        token
-        for token in re.findall(r"[a-z0-9]+", normalized)
-        if len(token) >= 3
-        and token not in STOP_WORDS
-        and token not in WEAK_MATCH_WORDS
-    }
-
-
-def cosine_similarity(
-    left: set[str], right: set[str], inverse_frequency: dict[str, float]
-) -> float:
-    shared = left & right
-    if not shared:
-        return 0.0
-    left_norm = math.sqrt(sum(inverse_frequency[token] ** 2 for token in left))
-    right_norm = math.sqrt(sum(inverse_frequency[token] ** 2 for token in right))
-    if not left_norm or not right_norm:
-        return 0.0
-    dot_product = sum(inverse_frequency[token] ** 2 for token in shared)
-    return dot_product / (left_norm * right_norm)
-
-
-def cluster_articles(articles: Sequence[Article]) -> list[Topic]:
-    token_sets = [title_tokens(article.title) for article in articles]
-    document_frequency: Counter[str] = Counter()
-    for tokens in token_sets:
-        document_frequency.update(tokens)
-    count = len(articles)
-    inverse_frequency = {
-        token: math.log((count + 1) / (frequency + 1)) + 1
-        for token, frequency in document_frequency.items()
-    }
-
-    topics: list[Topic] = []
-    ordered = sorted(
-        zip(articles, token_sets),
-        key=lambda pair: pair[0].published,
-        reverse=True,
-    )
-    for article, tokens in ordered:
-        if not tokens:
-            continue
-        best_topic: Topic | None = None
-        best_similarity = 0.0
-        for topic in topics:
-            similarities = []
-            for member in topic.articles:
-                member_tokens = title_tokens(member.title)
-                if len(tokens & member_tokens) >= 2:
-                    similarities.append(
-                        cosine_similarity(tokens, member_tokens, inverse_frequency)
-                    )
-            similarity = max(similarities, default=0.0)
-            if similarity > best_similarity:
-                best_similarity = similarity
-                best_topic = topic
-        if best_topic is not None and best_similarity >= 0.20:
-            best_topic.articles.append(article)
-        else:
-            topics.append(Topic(articles=[article]))
-
-    for topic in topics:
-        unique_articles: dict[str, Article] = {}
-        for article in topic.articles:
-            key = normalized_url(article.url) or article.title.lower()
-            unique_articles.setdefault(key, article)
-        topic.articles = list(unique_articles.values())
-
+    articles_by_url: dict[str, Article] = {}
+    for item in results:
+        article = parse_newsdata_article(item)
+        if article is not None:
+            articles_by_url.setdefault(article.url, article)
     return sorted(
-        topics,
-        key=lambda topic: (len(topic.sources), len(topic.articles), topic.latest),
+        articles_by_url.values(),
+        key=lambda article: article.published,
         reverse=True,
     )
+
+
+def fetch_breaking_news(api_key: str) -> list[Article]:
+    params = urlencode(
+        {
+            "apikey": api_key,
+            "country": "us",
+            "language": "en",
+            "category": "breaking",
+            "size": 10,
+            "removeduplicate": 1,
+        }
+    )
+    request = urllib.request.Request(
+        f"https://newsdata.io/api/1/latest?{params}",
+        headers={"Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(
+            f"NewsData.io returned HTTP {exc.code}; check the API key and request quota"
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"could not reach NewsData.io: {exc.reason}") from exc
+    except (TimeoutError, OSError) as exc:
+        raise RuntimeError(f"could not complete NewsData.io request: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("NewsData.io returned an invalid JSON response") from exc
+    return parse_newsdata_response(payload)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -416,22 +302,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             reconfigure(errors="replace")
 
     parser = argparse.ArgumentParser(
-        description=(
-            "Find five frequently covered news topics from publisher RSS feeds "
-            "published within the last seven days."
-        )
+        description="Summarize five recent U.S. English-language breaking news articles."
     )
     parser.add_argument(
-        "--days",
+        "--hours",
         type=int,
-        default=7,
-        help="rolling number of days to include (default: 7)",
-    )
-    parser.add_argument(
-        "--feed",
-        action="append",
-        dest="feeds",
-        help="RSS or Atom feed URL; may be repeated to replace the defaults",
+        default=24,
+        help="rolling number of hours to include (default: 24)",
     )
     parser.add_argument(
         "--output",
@@ -439,12 +316,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         help=f"plain-text summary output path (default: {DEFAULT_OUTPUT})",
     )
     args = parser.parse_args(argv)
-    if args.days < 1:
-        parser.error("--days must be at least 1")
+    if args.hours < 1:
+        parser.error("--hours must be at least 1")
     try:
         load_env_file()
     except (OSError, ValueError) as exc:
         print(f"Could not load {ENV_FILE}: {exc}", file=sys.stderr)
+        return 1
+    news_api_key = environ.get("NEWSDATA_API_KEY")
+    if not news_api_key:
+        print(
+            f"NEWSDATA_API_KEY is not set. Add it to {ENV_FILE} or the environment.",
+            file=sys.stderr,
+        )
         return 1
     api_key = environ.get("OPENAI_API_KEY")
     if not api_key:
@@ -456,50 +340,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     model = environ.get("OPENAI_MODEL", DEFAULT_MODEL)
 
     now = datetime.now(timezone.utc)
-    cutoff = now - timedelta(days=args.days)
-    feed_urls = args.feeds or list(DEFAULT_FEEDS)
-    articles: list[Article] = []
-    successful_feeds = 0
-
-    for feed_url in feed_urls:
-        try:
-            source, feed_articles = fetch_feed(feed_url)
-        except (urllib.error.URLError, TimeoutError, OSError, ET.ParseError, ValueError) as exc:
-            print(f"Could not read feed {feed_url}: {exc}", file=sys.stderr)
-            continue
-        successful_feeds += 1
-        articles.extend(
-            article
-            for article in feed_articles
-            if cutoff <= article.published <= now
-        )
-        print(
-            f"Read {len(feed_articles)} dated headlines from {source}",
-            file=sys.stderr,
-        )
-
-    if successful_feeds == 0:
-        print("No feeds could be read; check the feed URLs and your connection.", file=sys.stderr)
+    cutoff = now - timedelta(hours=args.hours)
+    try:
+        articles = fetch_breaking_news(news_api_key)
+    except (RuntimeError, ValueError) as exc:
+        print(f"Could not retrieve NewsData.io breaking news: {exc}", file=sys.stderr)
         return 1
-    if not articles:
-        print(f"No dated headlines were found in the last {args.days} days.")
-        return 0
-
-    topics = cluster_articles(articles)[:5]
-    if len(topics) < 5:
+    articles = [
+        article
+        for article in articles
+        if cutoff <= article.published <= now
+    ][:5]
+    if len(articles) < 5:
         print(
-            f"Only {len(topics)} topics were found; at least five are needed "
-            "to create the requested summary.",
+            f"NewsData.io returned only {len(articles)} breaking articles in the last "
+            f"{args.hours} hours; five are needed.",
             file=sys.stderr,
         )
         return 1
 
-    representatives = [
-        max(topic.articles, key=lambda item: item.published)
-        for topic in topics
-    ]
     article_texts: list[str] = []
-    for index, article in enumerate(representatives, start=1):
+    for index, article in enumerate(articles, start=1):
         try:
             article_texts.append(fetch_article_text(article))
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
@@ -511,7 +372,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     summaries: list[str] = []
     for index, (article, article_text) in enumerate(
-        zip(representatives, article_texts),
+        zip(articles, article_texts),
         start=1,
     ):
         try:
@@ -521,20 +382,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
 
     output_lines = [
-        f"Weekly news summaries (last {args.days} days, UTC)",
+        f"Daily breaking-news summaries (last {args.hours} hours, UTC)",
         f"Generated: {now.isoformat()}",
         f"Summarized with OpenAI model: {model}",
+        "Articles selected from NewsData.io's breaking category, newest first.",
         "",
     ]
-    for index, (topic, article, summary) in enumerate(
-        zip(topics, representatives, summaries),
-        start=1,
-    ):
+    for index, (article, summary) in enumerate(zip(articles, summaries), start=1):
         output_lines.extend(
             [
                 f"{index}. {article.title}",
-                f"   Topic coverage: {len(topic.sources)} source(s), "
-                f"{len(topic.articles)} headline(s)",
+                f"   Published: {article.published.isoformat()}",
                 f"   Article source: {article.source}",
                 f"   Article URL: {article.url}",
                 f"   Summary: {summary}",
@@ -548,26 +406,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Could not write summary file {output_path}: {exc}", file=sys.stderr)
         return 1
 
-    print(f"Top news topics from the last {args.days} days (UTC)")
+    print(f"Five U.S. breaking news articles from the last {args.hours} hours (UTC)")
     print(
-        "Ranked by the number of distinct feeds covering a topic, then "
-        "headline count. Results reflect only the selected feeds.\n"
+        "Selected from NewsData.io's breaking category, newest first. "
+        "This is not a popularity ranking.\n"
     )
-    for index, (topic, representative) in enumerate(
-        zip(topics, representatives),
-        start=1,
-    ):
+    for index, article in enumerate(articles, start=1):
         print(
-            f"{index}. {representative.title} "
-            f"({len(topic.sources)} source(s), {len(topic.articles)} headline(s))"
+            f"{index}. {article.title} "
+            f"({article.source}, {article.published.isoformat()})"
         )
-        for article in sorted(
-            topic.articles,
-            key=lambda item: (item.source, item.published),
-            reverse=True,
-        )[:5]:
-            print(f"   - {article.source}: {article.title}")
-            print(f"     {article.url}")
     print(f"\nWrote article summaries to {output_path.resolve()}")
     return 0
 

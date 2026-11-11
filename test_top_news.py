@@ -9,117 +9,65 @@ from unittest.mock import patch
 
 from top_news import (
     Article,
-    cluster_articles,
     extract_article_text,
     environ,
+    fetch_breaking_news,
     load_env_file,
     main,
-    parse_feed,
+    parse_newsdata_response,
     summarize_article,
 )
 
 
-class ParseFeedTests(unittest.TestCase):
-    def test_parses_rss_and_channel_source(self) -> None:
-        xml = b"""<?xml version="1.0"?>
-        <rss version="2.0"><channel><title>Example News</title>
-          <item>
-            <title>Example event reported today</title>
-            <link>https://example.com/story</link>
-            <pubDate>Fri, 23 Oct 2026 10:00:00 GMT</pubDate>
-          </item>
-        </channel></rss>"""
+class NewsDataTests(unittest.TestCase):
+    def test_parses_and_sorts_newsdata_results_newest_first(self) -> None:
+        payload = {
+            "status": "success",
+            "results": [
+                {
+                    "article_id": "older",
+                    "title": "Older breaking story",
+                    "link": "https://one.example/older",
+                    "source_id": "one.example",
+                    "pubDate": "2026-10-29 10:00:00",
+                    "description": "Older summary",
+                },
+                {
+                    "article_id": "newer",
+                    "title": "Newer breaking story",
+                    "link": "https://two.example/newer",
+                    "source_id": "two.example",
+                    "pubDate": "2026-10-29 12:00:00",
+                },
+            ],
+        }
 
-        source, articles = parse_feed(xml, "https://example.com/rss")
+        articles = parse_newsdata_response(payload)
 
-        self.assertEqual(source, "Example News")
-        self.assertEqual(len(articles), 1)
-        self.assertEqual(articles[0].url, "https://example.com/story")
         self.assertEqual(
-            articles[0].published,
-            datetime(2026, 10, 23, 10, 0, tzinfo=timezone.utc),
+            [article.title for article in articles],
+            ["Newer breaking story", "Older breaking story"],
         )
+        self.assertEqual(articles[0].source, "two.example")
 
-    def test_parses_rdf_atom_style_feed_links(self) -> None:
-        xml = b"""<?xml version="1.0"?>
-        <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
-          xmlns="http://purl.org/rss/1.0/">
-          <channel><title>Example Wire</title></channel>
-          <item><title>Example event update</title>
-            <link>https://example.com/event</link>
-            <dc:date xmlns:dc="http://purl.org/dc/elements/1.1/">
-              2026-10-23T10:00:00Z
-            </dc:date>
-          </item>
-        </rdf:RDF>"""
+    def test_fetches_us_english_breaking_news_without_unsupported_timeframe(self) -> None:
+        payload = json.dumps({"status": "success", "results": []}).encode()
+        with patch(
+            "top_news.urllib.request.urlopen",
+            return_value=BytesIO(payload),
+        ) as urlopen:
+            articles = fetch_breaking_news("test-token")
 
-        source, articles = parse_feed(xml, "https://example.com/feed.rdf")
-
-        self.assertEqual(source, "Example Wire")
-        self.assertEqual(len(articles), 1)
-        self.assertEqual(articles[0].url, "https://example.com/event")
-
-
-class ClusterArticlesTests(unittest.TestCase):
-    def test_groups_matching_coverage_and_ranks_multi_source_topics_first(self) -> None:
-        published = datetime(2026, 10, 23, 10, 0, tzinfo=timezone.utc)
-        articles = [
-            Article(
-                "Ebola vaccine trial begins in Congo",
-                "https://one.example/ebola",
-                "One News",
-                published,
-            ),
-            Article(
-                "Congo begins Ebola vaccine trial",
-                "https://two.example/ebola",
-                "Two News",
-                published,
-            ),
-            Article(
-                "Local football club wins weekend match",
-                "https://one.example/football",
-                "One News",
-                published,
-            ),
-        ]
-
-        topics = cluster_articles(articles)
-
-        self.assertEqual(len(topics), 2)
-        self.assertEqual(topics[0].sources, {"One News", "Two News"})
-        self.assertEqual(len(topics[0].articles), 2)
-        self.assertEqual(topics[1].sources, {"One News"})
-
-    def test_groups_differently_worded_coverage_of_the_same_event(self) -> None:
-        published = datetime(2026, 10, 23, 10, 0, tzinfo=timezone.utc)
-        headlines = [
-            ("Seven shot dead by gunmen at church funeral in Jordan", "One News"),
-            ("Masked gunmen kill seven in attack on church funeral in Jordan", "Two News"),
-            ("Jordan: Karak church shooting leaves 7 dead, dozens injured", "Three News"),
-            ("Several killed, dozens wounded in Jordan church shooting", "Four News"),
-            (
-                "Israeli forces begin demolishing Palestinian buildings in Hebron after soldiers shot dead",
-                "Five News",
-            ),
-            (
-                "French student protests continue after meeting with Macron",
-                "Six News",
-            ),
-        ]
-        articles = [
-            Article(title, f"https://{source.lower().replace(' ', '')}.example/{index}", source, published)
-            for index, (title, source) in enumerate(headlines)
-        ]
-
-        topics = cluster_articles(articles)
-
-        self.assertEqual(len(topics), 3)
-        jordan_topic = next(topic for topic in topics if "One News" in topic.sources)
-        self.assertEqual(
-            jordan_topic.sources,
-            {"One News", "Two News", "Three News", "Four News"},
-        )
+        self.assertEqual(articles, [])
+        request = urlopen.call_args.args[0]
+        self.assertIn("newsdata.io/api/1/latest", request.full_url)
+        self.assertIn("apikey=test-token", request.full_url)
+        self.assertIn("country=us", request.full_url)
+        self.assertIn("language=en", request.full_url)
+        self.assertIn("category=breaking", request.full_url)
+        self.assertNotIn("timeframe=", request.full_url)
+        self.assertIn("size=10", request.full_url)
+        self.assertIn("removeduplicate=1", request.full_url)
 
 
 class ArticleSummaryTests(unittest.TestCase):
@@ -228,10 +176,13 @@ class ArticleSummaryTests(unittest.TestCase):
             with (
                 patch.dict(
                     "top_news.environ",
-                    {"OPENAI_API_KEY": "test-key"},
+                    {
+                        "OPENAI_API_KEY": "openai-test-key",
+                        "NEWSDATA_API_KEY": "newsdata-test-key",
+                    },
                     clear=True,
                 ),
-                patch("top_news.fetch_feed", return_value=("Example News", articles)),
+                patch("top_news.fetch_breaking_news", return_value=articles),
                 patch(
                     "top_news.fetch_article_text",
                     return_value="Verified article content.",
