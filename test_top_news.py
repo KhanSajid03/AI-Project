@@ -15,6 +15,7 @@ from top_news import (
     load_env_file,
     main,
     parse_newsdata_response,
+    send_summary_email,
     summarize_article,
 )
 
@@ -71,6 +72,29 @@ class NewsDataTests(unittest.TestCase):
 
 
 class ArticleSummaryTests(unittest.TestCase):
+    def test_sends_summary_to_configured_brevo_recipient(self) -> None:
+        response = BytesIO(json.dumps({"messageId": "brevo-message-id"}).encode())
+        with patch("top_news.urllib.request.urlopen", return_value=response) as urlopen:
+            message_id = send_summary_email("Daily summary text", "test-brevo-key")
+
+        self.assertEqual(message_id, "brevo-message-id")
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.full_url, "https://api.brevo.com/v3/smtp/email")
+        self.assertEqual(request.get_header("Api-key"), "test-brevo-key")
+        sent_body = json.loads(request.data)
+        self.assertEqual(
+            sent_body["sender"]["email"],
+            "sajidkhanmn03@gmail.com",
+        )
+        self.assertEqual(
+            sent_body["to"],
+            [
+                {"email": "sajid.khan.mn@gmail.com"},
+                {"email": "shyem@hotmail.com"},
+            ],
+        )
+        self.assertEqual(sent_body["textContent"], "Daily summary text")
+
     def test_loads_env_file_without_overriding_existing_environment(self) -> None:
         with TemporaryDirectory() as directory:
             env_path = Path(directory) / ".env"
@@ -179,10 +203,12 @@ class ArticleSummaryTests(unittest.TestCase):
                     {
                         "OPENAI_API_KEY": "openai-test-key",
                         "NEWSDATA_API_KEY": "newsdata-test-key",
+                        "BREVO_API_KEY": "brevo-test-key",
                     },
                     clear=True,
                 ),
                 patch("top_news.fetch_breaking_news", return_value=articles),
+                patch("top_news.send_summary_email", return_value="brevo-message-id") as send_email,
                 patch(
                     "top_news.fetch_article_text",
                     return_value="Verified article content.",
@@ -202,6 +228,11 @@ class ArticleSummaryTests(unittest.TestCase):
         self.assertEqual(summary_file.count("   Summary:"), 5)
         self.assertIn("https://example.com/story-", summary_file)
         self.assertIn("Summary for Earthquake disrupts transport in Peru.", summary_file)
+        self.assertEqual(
+            send_email.call_args.args[0],
+            summary_file,
+        )
+        self.assertEqual(send_email.call_args.args[1], "brevo-test-key")
 
 
 if __name__ == "__main__":

@@ -21,6 +21,12 @@ MAX_ARTICLE_BYTES = 2 * 1024 * 1024
 MAX_ARTICLE_CHARS = 10_000
 DEFAULT_MODEL = "gpt-4.1-mini"
 DEFAULT_OUTPUT = "daily_news_summary.txt"
+BREVO_SENDER_EMAIL = "sajidkhanmn03@gmail.com"
+BREVO_RECIPIENT_EMAILS = (
+    "sajid.khan.mn@gmail.com",
+    "shyem@hotmail.com",
+)
+BREVO_SENDER_NAME = "Daily News Digest"
 ENV_FILE = Path(__file__).resolve().with_name(".env")
 
 
@@ -295,6 +301,47 @@ def fetch_breaking_news(api_key: str) -> list[Article]:
     return parse_newsdata_response(payload)
 
 
+def send_summary_email(summary: str, api_key: str) -> str:
+    body = json.dumps(
+        {
+            "sender": {
+                "name": BREVO_SENDER_NAME,
+                "email": BREVO_SENDER_EMAIL,
+            },
+            "to": [{"email": email} for email in BREVO_RECIPIENT_EMAILS],
+            "subject": "Your Daily Breaking News Summary",
+            "textContent": summary,
+        }
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        "https://api.brevo.com/v3/smtp/email",
+        data=body,
+        headers={
+            "api-key": api_key,
+            "accept": "application/json",
+            "content-type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read(2000).decode("utf-8", errors="replace")
+        raise RuntimeError(f"Brevo returned HTTP {exc.code}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"could not reach Brevo: {exc.reason}") from exc
+    except (TimeoutError, OSError) as exc:
+        raise RuntimeError(f"could not complete Brevo request: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("Brevo returned an invalid JSON response") from exc
+
+    message_id = payload.get("messageId") if isinstance(payload, dict) else None
+    if not isinstance(message_id, str) or not message_id:
+        raise RuntimeError("Brevo accepted the request without returning a message ID")
+    return message_id
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
@@ -334,6 +381,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not api_key:
         print(
             f"OPENAI_API_KEY is not set. Add it to {ENV_FILE} or the environment.",
+            file=sys.stderr,
+        )
+        return 1
+    brevo_api_key = environ.get("BREVO_API_KEY")
+    if not brevo_api_key:
+        print(
+            f"BREVO_API_KEY is not set. Add it to {ENV_FILE} or the environment.",
             file=sys.stderr,
         )
         return 1
@@ -406,6 +460,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Could not write summary file {output_path}: {exc}", file=sys.stderr)
         return 1
 
+    try:
+        message_id = send_summary_email("\n".join(output_lines), brevo_api_key)
+    except RuntimeError as exc:
+        print(f"Could not email the summary through Brevo: {exc}", file=sys.stderr)
+        return 1
+
     print(f"Five U.S. breaking news articles from the last {args.hours} hours (UTC)")
     print(
         "Selected from NewsData.io's breaking category, newest first. "
@@ -417,6 +477,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"({article.source}, {article.published.isoformat()})"
         )
     print(f"\nWrote article summaries to {output_path.resolve()}")
+    print(
+        f"Emailed the summary to {', '.join(BREVO_RECIPIENT_EMAILS)} "
+        f"(message ID: {message_id})"
+    )
     return 0
 
 
