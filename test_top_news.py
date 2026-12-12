@@ -2,10 +2,11 @@ import json
 from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 from top_news import (
     Article,
@@ -75,23 +76,22 @@ class ArticleSummaryTests(unittest.TestCase):
     def test_sends_summary_to_configured_brevo_recipient(self) -> None:
         response = BytesIO(json.dumps({"messageId": "brevo-message-id"}).encode())
         with patch("top_news.urllib.request.urlopen", return_value=response) as urlopen:
-            message_id = send_summary_email("Daily summary text", "test-brevo-key")
+            message_id = send_summary_email(
+                "Daily summary text",
+                "test-brevo-key",
+                "sender@example.com",
+                ["a@example.com", "b@example.com"],
+            )
 
         self.assertEqual(message_id, "brevo-message-id")
         request = urlopen.call_args.args[0]
         self.assertEqual(request.full_url, "https://api.brevo.com/v3/smtp/email")
         self.assertEqual(request.get_header("Api-key"), "test-brevo-key")
         sent_body = json.loads(request.data)
-        self.assertEqual(
-            sent_body["sender"]["email"],
-            "sajidkhanmn03@gmail.com",
-        )
+        self.assertEqual(sent_body["sender"]["email"], "sender@example.com")
         self.assertEqual(
             sent_body["to"],
-            [
-                {"email": "sajid.khan.mn@gmail.com"},
-                {"email": "shyem@hotmail.com"},
-            ],
+            [{"email": "a@example.com"}, {"email": "b@example.com"}],
         )
         self.assertEqual(sent_body["textContent"], "Daily summary text")
 
@@ -139,41 +139,41 @@ class ArticleSummaryTests(unittest.TestCase):
         self.assertNotIn("Navigation text", text)
         self.assertNotIn("Script text", text)
 
-    def test_sends_source_grounded_prompt_to_openai_responses_api(self) -> None:
-        article = Article(
+    def _article(self) -> Article:
+        return Article(
             "Example headline",
             "https://example.com/story",
             "Example News",
             datetime(2026, 10, 23, 10, 0, tzinfo=timezone.utc),
         )
-        response = BytesIO(
-            json.dumps(
-                {
-                    "output": [
-                        {
-                            "type": "message",
-                            "content": [
-                                {
-                                    "type": "output_text",
-                                    "text": "A concise article summary.",
-                                }
-                            ],
-                        }
-                    ]
-                }
-            ).encode()
+
+    def test_sends_source_grounded_prompt_to_claude(self) -> None:
+        client = MagicMock()
+        client.messages.create.return_value = SimpleNamespace(
+            stop_reason="end_turn",
+            content=[
+                SimpleNamespace(type="thinking", thinking=""),
+                SimpleNamespace(type="text", text="A concise article summary."),
+            ],
         )
 
-        with patch("top_news.urllib.request.urlopen", return_value=response) as urlopen:
-            summary = summarize_article(article, "Verified article text.", "test-key", "test-model")
+        summary = summarize_article(
+            self._article(), "Verified article text.", client, "test-model"
+        )
 
         self.assertEqual(summary, "A concise article summary.")
-        request = urlopen.call_args.args[0]
-        self.assertEqual(request.full_url, "https://api.openai.com/v1/responses")
-        self.assertEqual(request.get_header("Authorization"), "Bearer test-key")
-        sent_body = json.loads(request.data)
-        self.assertEqual(sent_body["model"], "test-model")
-        self.assertIn("Verified article text.", sent_body["input"])
+        kwargs = client.messages.create.call_args.kwargs
+        self.assertEqual(kwargs["model"], "test-model")
+        self.assertIn("Verified article text.", kwargs["messages"][0]["content"])
+
+    def test_raises_when_claude_refuses(self) -> None:
+        client = MagicMock()
+        client.messages.create.return_value = SimpleNamespace(
+            stop_reason="refusal", content=[]
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "declined"):
+            summarize_article(self._article(), "Article text.", client, "test-model")
 
     def test_main_writes_five_source_linked_summaries(self) -> None:
         published = datetime.now(timezone.utc)
@@ -201,13 +201,16 @@ class ArticleSummaryTests(unittest.TestCase):
                 patch.dict(
                     "top_news.environ",
                     {
-                        "OPENAI_API_KEY": "openai-test-key",
+                        "ANTHROPIC_API_KEY": "anthropic-test-key",
                         "NEWSDATA_API_KEY": "newsdata-test-key",
                         "BREVO_API_KEY": "brevo-test-key",
+                        "BREVO_SENDER_EMAIL": "sender@example.com",
+                        "BREVO_RECIPIENT_EMAILS": "a@example.com,b@example.com",
                     },
                     clear=True,
                 ),
                 patch("top_news.fetch_breaking_news", return_value=articles),
+                patch("top_news.anthropic.Anthropic"),
                 patch("top_news.send_summary_email", return_value="brevo-message-id") as send_email,
                 patch(
                     "top_news.fetch_article_text",
@@ -233,6 +236,96 @@ class ArticleSummaryTests(unittest.TestCase):
             summary_file,
         )
         self.assertEqual(send_email.call_args.args[1], "brevo-test-key")
+        self.assertEqual(send_email.call_args.args[2], "sender@example.com")
+        self.assertEqual(
+            send_email.call_args.args[3], ["a@example.com", "b@example.com"]
+        )
+        self.assertNotIn("a@example.com", output.getvalue())
+
+    def _run_main_with_articles(self, articles, **env_overrides):
+        env = {
+            "ANTHROPIC_API_KEY": "anthropic-test-key",
+            "NEWSDATA_API_KEY": "newsdata-test-key",
+            "BREVO_API_KEY": "brevo-test-key",
+            "BREVO_SENDER_EMAIL": "sender@example.com",
+            "BREVO_RECIPIENT_EMAILS": "a@example.com",
+        }
+        env.update(env_overrides)
+        env = {key: value for key, value in env.items() if value is not None}
+        with TemporaryDirectory() as directory:
+            output_path = Path(directory) / "summary.txt"
+            errors = StringIO()
+            with (
+                patch.dict("top_news.environ", env, clear=True),
+                patch("top_news.fetch_breaking_news", return_value=articles),
+                patch("top_news.anthropic.Anthropic"),
+                patch("top_news.send_summary_email", return_value="id") as send_email,
+                patch("top_news.fetch_article_text", return_value="Article content."),
+                patch(
+                    "top_news.summarize_article",
+                    side_effect=lambda article, *_: f"Summary for {article.title}.",
+                ),
+                redirect_stdout(StringIO()),
+                redirect_stderr(errors),
+            ):
+                result = main(["--output", str(output_path)])
+            summary_file = (
+                output_path.read_text(encoding="utf-8") if output_path.exists() else None
+            )
+        return result, summary_file, errors.getvalue(), send_email
+
+    def test_main_summarizes_fewer_than_five_recent_articles(self) -> None:
+        now = datetime.now(timezone.utc)
+        articles = [
+            Article("Recent one", "https://example.com/1", "Example", now),
+            Article("Recent two", "https://example.com/2", "Example", now - timedelta(hours=2)),
+            Article("Too old", "https://example.com/3", "Example", now - timedelta(hours=30)),
+        ]
+
+        result, summary_file, errors, send_email = self._run_main_with_articles(articles)
+
+        self.assertEqual(result, 0)
+        self.assertEqual(summary_file.count("   Summary:"), 2)
+        self.assertNotIn("Too old", summary_file)
+        self.assertIn("only 2 breaking article(s)", errors)
+        send_email.assert_called_once()
+
+    def test_main_fails_when_no_articles_are_recent(self) -> None:
+        old = datetime.now(timezone.utc) - timedelta(hours=48)
+        articles = [Article("Old story", "https://example.com/old", "Example", old)]
+
+        result, summary_file, errors, send_email = self._run_main_with_articles(articles)
+
+        self.assertEqual(result, 1)
+        self.assertIsNone(summary_file)
+        self.assertIn("no breaking articles", errors)
+        send_email.assert_not_called()
+
+    def test_main_fails_without_recipient_emails(self) -> None:
+        now = datetime.now(timezone.utc)
+        articles = [Article("Story", "https://example.com/1", "Example", now)]
+
+        result, summary_file, errors, send_email = self._run_main_with_articles(
+            articles, BREVO_RECIPIENT_EMAILS=None
+        )
+
+        self.assertEqual(result, 1)
+        self.assertIsNone(summary_file)
+        self.assertIn("BREVO_RECIPIENT_EMAILS is not set", errors)
+        send_email.assert_not_called()
+
+    def test_main_splits_recipient_list_with_spaces_and_trailing_comma(self) -> None:
+        now = datetime.now(timezone.utc)
+        articles = [Article("Story", "https://example.com/1", "Example", now)]
+
+        result, _, _, send_email = self._run_main_with_articles(
+            articles, BREVO_RECIPIENT_EMAILS=" a@example.com , b@example.com, "
+        )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            send_email.call_args.args[3], ["a@example.com", "b@example.com"]
+        )
 
 
 if __name__ == "__main__":

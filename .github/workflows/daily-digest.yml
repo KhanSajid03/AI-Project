@@ -1,0 +1,69 @@
+name: Daily news digest
+
+on:
+  schedule:
+    # GitHub cron runs in UTC. 9:00 America/Chicago is 14:00 UTC during CDT
+    # and 15:00 UTC during CST; the gate step below keeps only the right one.
+    - cron: "0 14 * * *"
+    - cron: "0 15 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-news-digest
+  cancel-in-progress: false
+
+jobs:
+  digest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check it is 9am in Chicago
+        id: gate
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          offset=$(TZ=America/Chicago date +%z)
+          run=true
+          if [ "$SCHEDULE" = "0 14 * * *" ] && [ "$offset" != "-0500" ]; then run=false; fi
+          if [ "$SCHEDULE" = "0 15 * * *" ] && [ "$offset" != "-0600" ]; then run=false; fi
+          echo "Chicago UTC offset: $offset, schedule: ${SCHEDULE:-manual}, run: $run"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.run == 'true'
+
+      - uses: actions/setup-python@v5
+        if: steps.gate.outputs.run == 'true'
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install dependencies
+        if: steps.gate.outputs.run == 'true'
+        run: pip install -r requirements.txt
+
+      - name: Run tests
+        if: steps.gate.outputs.run == 'true'
+        run: python -m unittest test_top_news
+
+      - name: Build and email the digest
+        if: steps.gate.outputs.run == 'true'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          NEWSDATA_API_KEY: ${{ secrets.NEWSDATA_API_KEY }}
+          BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
+          BREVO_SENDER_EMAIL: ${{ secrets.BREVO_SENDER_EMAIL }}
+          BREVO_RECIPIENT_EMAILS: ${{ secrets.BREVO_RECIPIENT_EMAILS }}
+        run: python top_news.py
+
+      - name: Upload summary
+        if: always() && steps.gate.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: daily_news_summary
+          path: daily_news_summary.txt
+          if-no-files-found: ignore
+          retention-days: 14

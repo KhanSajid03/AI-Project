@@ -16,16 +16,14 @@ from os import environ
 from typing import Sequence
 from urllib.parse import urlencode, urlsplit
 
+import anthropic
 
+
+MAX_ARTICLES = 5
 MAX_ARTICLE_BYTES = 2 * 1024 * 1024
 MAX_ARTICLE_CHARS = 10_000
-DEFAULT_MODEL = "gpt-4.1-mini"
+DEFAULT_MODEL = "claude-haiku-5-5"
 DEFAULT_OUTPUT = "daily_news_summary.txt"
-BREVO_SENDER_EMAIL = "sajidkhanmn03@gmail.com"
-BREVO_RECIPIENT_EMAILS = (
-    "sajid.khan.mn@gmail.com",
-    "shyem@hotmail.com",
-)
 BREVO_SENDER_NAME = "Daily News Digest"
 ENV_FILE = Path(__file__).resolve().with_name(".env")
 
@@ -158,7 +156,7 @@ def fetch_article_text(article: Article) -> str:
 
 
 def summarize_article(
-    article: Article, article_text: str, api_key: str, model: str
+    article: Article, article_text: str, client: anthropic.Anthropic, model: str
 ) -> str:
     prompt = (
         "Write a neutral, accurate summary of this news article in 2-3 concise "
@@ -170,45 +168,35 @@ def summarize_article(
         f"URL: {article.url}\n\n"
         f"Article text begins:\n{article_text}\nArticle text ends."
     )
-    body = json.dumps(
-        {
-            "model": model,
-            "input": prompt,
-            "max_output_tokens": 180,
-        }
-    ).encode("utf-8")
-    request = urllib.request.Request(
-        "https://api.openai.com/v1/responses",
-        data=body,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            payload = json.load(response)
-    except urllib.error.HTTPError as exc:
-        detail = exc.read(2000).decode("utf-8", errors="replace")
-        raise RuntimeError(f"OpenAI API returned HTTP {exc.code}: {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"could not reach the OpenAI API: {exc.reason}") from exc
-    except (TimeoutError, OSError) as exc:
-        raise RuntimeError(f"could not complete the OpenAI API request: {exc}") from exc
-    except json.JSONDecodeError as exc:
-        raise RuntimeError("OpenAI returned an invalid JSON response") from exc
+        response = client.messages.create(
+            model=model,
+            max_tokens=4000,
+            output_config={"effort": "low"},
+            messages=[{"role": "user", "content": prompt}],
+        )
+    except anthropic.AuthenticationError as exc:
+        raise RuntimeError("Claude API rejected the ANTHROPIC_API_KEY") from exc
+    except anthropic.NotFoundError as exc:
+        raise RuntimeError(f"Claude model {model!r} was not found") from exc
+    except anthropic.RateLimitError as exc:
+        raise RuntimeError("Claude API rate limit reached; try again later") from exc
+    except anthropic.APIStatusError as exc:
+        raise RuntimeError(
+            f"Claude API returned HTTP {exc.status_code}: {exc.message}"
+        ) from exc
+    except anthropic.APIConnectionError as exc:
+        raise RuntimeError(f"could not reach the Claude API: {exc}") from exc
 
-    output = [
-        part["text"]
-        for item in payload.get("output", [])
-        if item.get("type") == "message"
-        for part in item.get("content", [])
-        if part.get("type") == "output_text" and part.get("text")
-    ]
-    summary = "\n".join(output).strip()
+    if response.stop_reason == "refusal":
+        raise RuntimeError("Claude declined to summarize this article")
+    summary = "\n".join(
+        block.text for block in response.content if block.type == "text"
+    ).strip()
     if not summary:
-        raise RuntimeError("OpenAI returned no summary text")
+        raise RuntimeError(
+            f"Claude returned no summary text (stop reason: {response.stop_reason})"
+        )
     return summary
 
 
@@ -301,14 +289,20 @@ def fetch_breaking_news(api_key: str) -> list[Article]:
     return parse_newsdata_response(payload)
 
 
-def send_summary_email(summary: str, api_key: str) -> str:
+def parse_email_list(value: str) -> list[str]:
+    return [email.strip() for email in value.split(",") if email.strip()]
+
+
+def send_summary_email(
+    summary: str, api_key: str, sender: str, recipients: Sequence[str]
+) -> str:
     body = json.dumps(
         {
             "sender": {
                 "name": BREVO_SENDER_NAME,
-                "email": BREVO_SENDER_EMAIL,
+                "email": sender,
             },
-            "to": [{"email": email} for email in BREVO_RECIPIENT_EMAILS],
+            "to": [{"email": email} for email in recipients],
             "subject": "Your Daily Breaking News Summary",
             "textContent": summary,
         }
@@ -349,7 +343,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reconfigure(errors="replace")
 
     parser = argparse.ArgumentParser(
-        description="Summarize five recent U.S. English-language breaking news articles."
+        description="Summarize up to five recent U.S. English-language breaking news articles."
     )
     parser.add_argument(
         "--hours",
@@ -377,10 +371,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-    api_key = environ.get("OPENAI_API_KEY")
-    if not api_key:
+    if not environ.get("ANTHROPIC_API_KEY"):
         print(
-            f"OPENAI_API_KEY is not set. Add it to {ENV_FILE} or the environment.",
+            f"ANTHROPIC_API_KEY is not set. Add it to {ENV_FILE} or the environment.",
             file=sys.stderr,
         )
         return 1
@@ -391,7 +384,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-    model = environ.get("OPENAI_MODEL", DEFAULT_MODEL)
+    sender_email = environ.get("BREVO_SENDER_EMAIL", "").strip()
+    if not sender_email:
+        print(
+            f"BREVO_SENDER_EMAIL is not set. Add it to {ENV_FILE} or the environment.",
+            file=sys.stderr,
+        )
+        return 1
+    recipient_emails = parse_email_list(environ.get("BREVO_RECIPIENT_EMAILS", ""))
+    if not recipient_emails:
+        print(
+            "BREVO_RECIPIENT_EMAILS is not set. Add a comma-separated list to "
+            f"{ENV_FILE} or the environment.",
+            file=sys.stderr,
+        )
+        return 1
+    model = environ.get("CLAUDE_MODEL", DEFAULT_MODEL)
 
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=args.hours)
@@ -404,14 +412,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         article
         for article in articles
         if cutoff <= article.published <= now
-    ][:5]
-    if len(articles) < 5:
+    ][:MAX_ARTICLES]
+    if not articles:
         print(
-            f"NewsData.io returned only {len(articles)} breaking articles in the last "
-            f"{args.hours} hours; five are needed.",
+            f"NewsData.io returned no breaking articles from the last {args.hours} hours.",
             file=sys.stderr,
         )
         return 1
+    if len(articles) < MAX_ARTICLES:
+        print(
+            f"Note: NewsData.io returned only {len(articles)} breaking article(s) from "
+            f"the last {args.hours} hours; summarizing those.",
+            file=sys.stderr,
+        )
 
     article_texts: list[str] = []
     for index, article in enumerate(articles, start=1):
@@ -424,13 +437,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 1
 
+    client = anthropic.Anthropic()
     summaries: list[str] = []
     for index, (article, article_text) in enumerate(
         zip(articles, article_texts),
         start=1,
     ):
         try:
-            summaries.append(summarize_article(article, article_text, api_key, model))
+            summaries.append(summarize_article(article, article_text, client, model))
         except RuntimeError as exc:
             print(f"Could not summarize article {index}: {exc}", file=sys.stderr)
             return 1
@@ -438,7 +452,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     output_lines = [
         f"Daily breaking-news summaries (last {args.hours} hours, UTC)",
         f"Generated: {now.isoformat()}",
-        f"Summarized with OpenAI model: {model}",
+        f"Summarized with Claude model: {model}",
         "Articles selected from NewsData.io's breaking category, newest first.",
         "",
     ]
@@ -461,12 +475,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     try:
-        message_id = send_summary_email("\n".join(output_lines), brevo_api_key)
+        message_id = send_summary_email(
+            "\n".join(output_lines), brevo_api_key, sender_email, recipient_emails
+        )
     except RuntimeError as exc:
         print(f"Could not email the summary through Brevo: {exc}", file=sys.stderr)
         return 1
 
-    print(f"Five U.S. breaking news articles from the last {args.hours} hours (UTC)")
+    print(
+        f"{len(articles)} U.S. breaking news article(s) from the last "
+        f"{args.hours} hours (UTC)"
+    )
     print(
         "Selected from NewsData.io's breaking category, newest first. "
         "This is not a popularity ranking.\n"
@@ -478,7 +497,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     print(f"\nWrote article summaries to {output_path.resolve()}")
     print(
-        f"Emailed the summary to {', '.join(BREVO_RECIPIENT_EMAILS)} "
+        f"Emailed the summary to {len(recipient_emails)} recipient(s) "
         f"(message ID: {message_id})"
     )
     return 0
