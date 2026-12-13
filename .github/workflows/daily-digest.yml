@@ -2,10 +2,11 @@ name: Daily news digest
 
 on:
   schedule:
-    # GitHub cron runs in UTC. 9:00 America/Chicago is 14:00 UTC during CDT
-    # and 15:00 UTC during CST; the gate step below keeps only the right one.
-    - cron: "0 14 * * *"
-    - cron: "0 15 * * *"
+    # GitHub cron runs in UTC. 8:53 America/Chicago is 13:53 UTC during CDT
+    # and 14:53 UTC during CST; the gate step below keeps only the right one.
+    # Scheduled off the hour because GitHub delays or drops top-of-hour runs.
+    - cron: "53 13 * * *"
+    - cron: "53 14 * * *"
   workflow_dispatch:
 
 permissions:
@@ -20,15 +21,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Check it is 9am in Chicago
+      - name: Check it is morning run time in Chicago
         id: gate
         env:
           SCHEDULE: ${{ github.event.schedule }}
         run: |
           offset=$(TZ=America/Chicago date +%z)
           run=true
-          if [ "$SCHEDULE" = "0 14 * * *" ] && [ "$offset" != "-0500" ]; then run=false; fi
-          if [ "$SCHEDULE" = "0 15 * * *" ] && [ "$offset" != "-0600" ]; then run=false; fi
+          if [ "$SCHEDULE" = "53 13 * * *" ] && [ "$offset" != "-0500" ]; then run=false; fi
+          if [ "$SCHEDULE" = "53 14 * * *" ] && [ "$offset" != "-0600" ]; then run=false; fi
           echo "Chicago UTC offset: $offset, schedule: ${SCHEDULE:-manual}, run: $run"
           echo "run=$run" >> "$GITHUB_OUTPUT"
 
