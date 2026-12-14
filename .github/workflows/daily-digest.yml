@@ -2,11 +2,12 @@ name: Daily news digest
 
 on:
   schedule:
-    # GitHub cron runs in UTC. 4:53 America/Chicago is 09:53 UTC during CDT
-    # and 10:53 UTC during CST; the gate step below keeps only the right one.
-    # Scheduled off the hour because GitHub delays or drops top-of-hour runs.
-    - cron: "53 9 * * *"
-    - cron: "53 10 * * *"
+    # TEMPORARY: every 30 minutes (:00 and :30), to check the scheduler fires.
+    # The gate step only filters the "53 9" / "53 10" crons, so these all run.
+    # To restore 4:53am Central, put back:
+    #   - cron: "53 9 * * *"
+    #   - cron: "53 10 * * *"
+    - cron: "0,30 * * * *"
   workflow_dispatch:
 
 permissions:
