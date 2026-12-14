@@ -1,13 +1,9 @@
 name: Daily news digest
 
 on:
-  schedule:
-    # TEMPORARY: every 30 minutes (:00 and :30), to check the scheduler fires.
-    # The gate step only filters the "53 9" / "53 10" crons, so these all run.
-    # To restore 4:53am Central, put back:
-    #   - cron: "53 9 * * *"
-    #   - cron: "53 10 * * *"
-    - cron: "0,30 * * * *"
+  # Started every day at 4:30am America/Chicago by an external cron-job.org job
+  # that calls the workflow_dispatch API. GitHub's own schedule trigger never
+  # fired for this workflow, so it is not used. Can also be run by hand.
   workflow_dispatch:
 
 permissions:
@@ -22,37 +18,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Check it is morning run time in Chicago
-        id: gate
-        env:
-          SCHEDULE: ${{ github.event.schedule }}
-        run: |
-          offset=$(TZ=America/Chicago date +%z)
-          run=true
-          if [ "$SCHEDULE" = "53 9 * * *" ] && [ "$offset" != "-0500" ]; then run=false; fi
-          if [ "$SCHEDULE" = "53 10 * * *" ] && [ "$offset" != "-0600" ]; then run=false; fi
-          echo "Chicago UTC offset: $offset, schedule: ${SCHEDULE:-manual}, run: $run"
-          echo "run=$run" >> "$GITHUB_OUTPUT"
-
       - uses: actions/checkout@v4
-        if: steps.gate.outputs.run == 'true'
 
       - uses: actions/setup-python@v5
-        if: steps.gate.outputs.run == 'true'
         with:
           python-version: "3.13"
           cache: pip
 
       - name: Install dependencies
-        if: steps.gate.outputs.run == 'true'
         run: pip install -r requirements.txt
 
       - name: Run tests
-        if: steps.gate.outputs.run == 'true'
         run: python -m unittest test_top_news
 
       - name: Build and email the digest
-        if: steps.gate.outputs.run == 'true'
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           NEWSDATA_API_KEY: ${{ secrets.NEWSDATA_API_KEY }}
@@ -62,7 +41,7 @@ jobs:
         run: python top_news.py
 
       - name: Upload summary
-        if: always() && steps.gate.outputs.run == 'true'
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: daily_news_summary
