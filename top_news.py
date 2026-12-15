@@ -452,7 +452,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     output_lines = [
         f"Daily breaking-news summaries (last {args.hours} hours, UTC)",
         f"Generated: {now.isoformat()}",
-        f"Summarized with Claude model: {model}",
         "Articles selected from NewsData.io's breaking category, newest first.",
         "",
     ]
