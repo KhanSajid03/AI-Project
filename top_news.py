@@ -264,7 +264,10 @@ def fetch_breaking_news(api_key: str) -> list[Article]:
             "apikey": api_key,
             "country": "us",
             "language": "en",
-            "category": "breaking",
+            # "breaking" is dominated by syndicated sports stories; world and
+            # politics from NewsData.io's top-ranked outlets give major news.
+            "category": "world,politics",
+            "prioritydomain": "top",
             "size": 10,
             "removeduplicate": 1,
         }
@@ -343,7 +346,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             reconfigure(errors="replace")
 
     parser = argparse.ArgumentParser(
-        description="Summarize up to five recent U.S. English-language breaking news articles."
+        description=(
+            "Summarize up to five recent U.S. English-language breaking news "
+            "articles from major outlets."
+        )
     )
     parser.add_argument(
         "--hours",
@@ -404,38 +410,48 @@ def main(argv: Sequence[str] | None = None) -> int:
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=args.hours)
     try:
-        articles = fetch_breaking_news(news_api_key)
+        candidates = fetch_breaking_news(news_api_key)
     except (RuntimeError, ValueError) as exc:
         print(f"Could not retrieve NewsData.io breaking news: {exc}", file=sys.stderr)
         return 1
-    articles = [
+    candidates = [
         article
-        for article in articles
+        for article in candidates
         if cutoff <= article.published <= now
-    ][:MAX_ARTICLES]
-    if not articles:
+    ]
+    if not candidates:
         print(
             f"NewsData.io returned no breaking articles from the last {args.hours} hours.",
             file=sys.stderr,
         )
         return 1
-    if len(articles) < MAX_ARTICLES:
-        print(
-            f"Note: NewsData.io returned only {len(articles)} breaking article(s) from "
-            f"the last {args.hours} hours; summarizing those.",
-            file=sys.stderr,
-        )
 
+    # Major outlets are often paywalled or block bots, so skip unreadable
+    # articles and move on to the next one instead of failing the run.
+    articles: list[Article] = []
     article_texts: list[str] = []
-    for index, article in enumerate(articles, start=1):
+    for article in candidates:
+        if len(articles) >= MAX_ARTICLES:
+            break
         try:
-            article_texts.append(fetch_article_text(article))
+            article_text = fetch_article_text(article)
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             print(
-                f"Could not read article {index} ({article.url}): {exc}",
+                f"Skipping unreadable article ({article.url}): {exc}",
                 file=sys.stderr,
             )
-            return 1
+            continue
+        articles.append(article)
+        article_texts.append(article_text)
+    if not articles:
+        print("None of the breaking articles could be read.", file=sys.stderr)
+        return 1
+    if len(articles) < MAX_ARTICLES:
+        print(
+            f"Note: only {len(articles)} readable breaking article(s) from the last "
+            f"{args.hours} hours; summarizing those.",
+            file=sys.stderr,
+        )
 
     client = anthropic.Anthropic()
     summaries: list[str] = []
@@ -452,7 +468,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     output_lines = [
         f"Daily breaking-news summaries (last {args.hours} hours, UTC)",
         f"Generated: {now.isoformat()}",
-        "Articles selected from NewsData.io's breaking category, newest first.",
+        "Articles from NewsData.io's world and politics categories, top-ranked "
+        "outlets only, newest first.",
         "",
     ]
     for index, (article, summary) in enumerate(zip(articles, summaries), start=1):
@@ -486,8 +503,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"{args.hours} hours (UTC)"
     )
     print(
-        "Selected from NewsData.io's breaking category, newest first. "
-        "This is not a popularity ranking.\n"
+        "Selected from NewsData.io's world and politics categories (top-ranked "
+        "outlets only), newest first. This is not a popularity ranking.\n"
     )
     for index, article in enumerate(articles, start=1):
         print(

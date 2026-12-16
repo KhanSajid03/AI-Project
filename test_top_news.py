@@ -66,10 +66,11 @@ class NewsDataTests(unittest.TestCase):
         self.assertIn("apikey=test-token", request.full_url)
         self.assertIn("country=us", request.full_url)
         self.assertIn("language=en", request.full_url)
-        self.assertIn("category=breaking", request.full_url)
+        self.assertIn("category=world%2Cpolitics", request.full_url)
         self.assertNotIn("timeframe=", request.full_url)
         self.assertIn("size=10", request.full_url)
         self.assertIn("removeduplicate=1", request.full_url)
+        self.assertIn("prioritydomain=top", request.full_url)
 
 
 class ArticleSummaryTests(unittest.TestCase):
@@ -242,7 +243,7 @@ class ArticleSummaryTests(unittest.TestCase):
         )
         self.assertNotIn("a@example.com", output.getvalue())
 
-    def _run_main_with_articles(self, articles, **env_overrides):
+    def _run_main_with_articles(self, articles, fetch_text=None, **env_overrides):
         env = {
             "ANTHROPIC_API_KEY": "anthropic-test-key",
             "NEWSDATA_API_KEY": "newsdata-test-key",
@@ -257,10 +258,14 @@ class ArticleSummaryTests(unittest.TestCase):
             errors = StringIO()
             with (
                 patch.dict("top_news.environ", env, clear=True),
+                patch("top_news.load_env_file"),
                 patch("top_news.fetch_breaking_news", return_value=articles),
                 patch("top_news.anthropic.Anthropic"),
                 patch("top_news.send_summary_email", return_value="id") as send_email,
-                patch("top_news.fetch_article_text", return_value="Article content."),
+                patch(
+                    "top_news.fetch_article_text",
+                    side_effect=fetch_text or (lambda _article: "Article content."),
+                ),
                 patch(
                     "top_news.summarize_article",
                     side_effect=lambda article, *_: f"Summary for {article.title}.",
@@ -287,8 +292,48 @@ class ArticleSummaryTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(summary_file.count("   Summary:"), 2)
         self.assertNotIn("Too old", summary_file)
-        self.assertIn("only 2 breaking article(s)", errors)
+        self.assertIn("only 2 readable breaking article(s)", errors)
         send_email.assert_called_once()
+
+    def test_main_skips_unreadable_articles_and_uses_next_ranked(self) -> None:
+        now = datetime.now(timezone.utc)
+        articles = [
+            Article(f"Story {index}", f"https://example.com/{index}", "Example", now)
+            for index in range(7)
+        ]
+
+        def fetch_text(article):
+            if article.url.endswith("/1"):
+                raise ValueError("paywalled")
+            return "Article content."
+
+        result, summary_file, errors, send_email = self._run_main_with_articles(
+            articles, fetch_text=fetch_text
+        )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(summary_file.count("   Summary:"), 5)
+        self.assertNotIn("Story 1\n", summary_file)
+        self.assertIn("Story 5", summary_file)
+        self.assertNotIn("Story 6", summary_file)
+        self.assertIn("Skipping unreadable article (https://example.com/1)", errors)
+        send_email.assert_called_once()
+
+    def test_main_fails_when_no_article_is_readable(self) -> None:
+        now = datetime.now(timezone.utc)
+        articles = [Article("Story", "https://example.com/1", "Example", now)]
+
+        def fetch_text(_article):
+            raise ValueError("blocked")
+
+        result, summary_file, errors, send_email = self._run_main_with_articles(
+            articles, fetch_text=fetch_text
+        )
+
+        self.assertEqual(result, 1)
+        self.assertIsNone(summary_file)
+        self.assertIn("could be read", errors)
+        send_email.assert_not_called()
 
     def test_main_fails_when_no_articles_are_recent(self) -> None:
         old = datetime.now(timezone.utc) - timedelta(hours=48)
