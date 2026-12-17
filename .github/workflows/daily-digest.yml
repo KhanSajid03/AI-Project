@@ -29,7 +29,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run tests
-        run: python -m unittest test_top_news
+        run: python -m unittest test_top_news test_newscast test_publish_youtube
 
       - name: Build and email the digest
         env:
@@ -38,6 +38,10 @@ jobs:
           BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
           BREVO_SENDER_EMAIL: ${{ secrets.BREVO_SENDER_EMAIL }}
           BREVO_RECIPIENT_EMAILS: ${{ secrets.BREVO_RECIPIENT_EMAILS }}
+          # The newscast is uploaded as private; the email links to it.
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
         run: python top_news.py
 
       - name: Upload summary
@@ -48,3 +52,16 @@ jobs:
           path: daily_news_summary.txt
           if-no-files-found: ignore
           retention-days: 14
+
+      # Backup copy of the video; the email links to the private YouTube upload.
+      - name: Upload newscast video
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: newscast
+          path: |
+            newscast/newscast.mp4
+            newscast/metadata.json
+            newscast/script.txt
+          if-no-files-found: ignore
+          retention-days: 7

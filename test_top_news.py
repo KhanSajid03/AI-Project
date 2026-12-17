@@ -1,3 +1,4 @@
+import base64
 import json
 from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
@@ -18,7 +19,18 @@ from top_news import (
     parse_newsdata_response,
     send_summary_email,
     summarize_article,
+    upload_newscast_private,
 )
+
+
+def fake_newscast(directory: Path) -> SimpleNamespace:
+    video_path = directory / "newscast.mp4"
+    video_path.write_bytes(b"fake-mp4")
+    return SimpleNamespace(
+        script=SimpleNamespace(to_text=lambda: "[Intro] SCRIPT TEXT"),
+        duration=30.0,
+        video_path=video_path,
+    )
 
 
 class NewsDataTests(unittest.TestCase):
@@ -95,6 +107,43 @@ class ArticleSummaryTests(unittest.TestCase):
             [{"email": "a@example.com"}, {"email": "b@example.com"}],
         )
         self.assertEqual(sent_body["textContent"], "Daily summary text")
+
+    def test_attaches_files_to_brevo_email_as_base64(self) -> None:
+        response = BytesIO(json.dumps({"messageId": "id"}).encode())
+        with TemporaryDirectory() as directory:
+            video = Path(directory) / "newscast.mp4"
+            video.write_bytes(b"fake-mp4")
+            with patch("top_news.urllib.request.urlopen", return_value=response) as urlopen:
+                send_summary_email("Text", "key", "s@example.com", ["a@example.com"], [video])
+
+        sent_body = json.loads(urlopen.call_args.args[0].data)
+        self.assertEqual(
+            sent_body["attachment"],
+            [{"name": "newscast.mp4", "content": base64.b64encode(b"fake-mp4").decode()}],
+        )
+
+    def test_private_upload_needs_youtube_settings(self) -> None:
+        newscast = SimpleNamespace(video_path=Path("newscast/newscast.mp4"))
+        with patch.dict("top_news.environ", {}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "YOUTUBE_CLIENT_ID"):
+                upload_newscast_private(newscast)
+
+        env = {
+            "YOUTUBE_CLIENT_ID": "cid",
+            "YOUTUBE_CLIENT_SECRET": "secret",
+            "YOUTUBE_REFRESH_TOKEN": "refresh",
+        }
+        with (
+            patch.dict("top_news.environ", env, clear=True),
+            patch("publish_youtube.publish", return_value={"id": "vid9"}) as publish,
+        ):
+            url = upload_newscast_private(newscast)
+
+        self.assertEqual(url, "https://www.youtube.com/shorts/vid9")
+        self.assertEqual(
+            publish.call_args.args,
+            (Path("newscast"), "private", ("cid", "secret", "refresh")),
+        )
 
     def test_loads_env_file_without_overriding_existing_environment(self) -> None:
         with TemporaryDirectory() as directory:
@@ -224,7 +273,7 @@ class ArticleSummaryTests(unittest.TestCase):
                 redirect_stdout(output),
                 redirect_stderr(errors),
             ):
-                result = main(["--output", str(output_path)])
+                result = main(["--output", str(output_path), "--no-video"])
 
             summary_file = output_path.read_text(encoding="utf-8")
 
@@ -243,7 +292,16 @@ class ArticleSummaryTests(unittest.TestCase):
         )
         self.assertNotIn("a@example.com", output.getvalue())
 
-    def _run_main_with_articles(self, articles, fetch_text=None, **env_overrides):
+    def _run_main_with_articles(
+        self,
+        articles,
+        fetch_text=None,
+        newscast=None,
+        args=(),
+        upload=None,
+        send=None,
+        **env_overrides,
+    ):
         env = {
             "ANTHROPIC_API_KEY": "anthropic-test-key",
             "NEWSDATA_API_KEY": "newsdata-test-key",
@@ -261,11 +319,21 @@ class ArticleSummaryTests(unittest.TestCase):
                 patch("top_news.load_env_file"),
                 patch("top_news.fetch_breaking_news", return_value=articles),
                 patch("top_news.anthropic.Anthropic"),
-                patch("top_news.send_summary_email", return_value="id") as send_email,
+                patch(
+                    "top_news.send_summary_email", side_effect=send or (lambda *_a: "id")
+                ) as send_email,
                 patch(
                     "top_news.fetch_article_text",
                     side_effect=fetch_text or (lambda _article: "Article content."),
                 ),
+                patch(
+                    "top_news.create_newscast",
+                    side_effect=newscast or (lambda *_args: fake_newscast(Path(directory))),
+                ) as create_newscast,
+                patch(
+                    "top_news.upload_newscast_private",
+                    side_effect=upload or (lambda _n: "https://www.youtube.com/shorts/abc123"),
+                ) as upload_newscast,
                 patch(
                     "top_news.summarize_article",
                     side_effect=lambda article, *_: f"Summary for {article.title}.",
@@ -273,10 +341,12 @@ class ArticleSummaryTests(unittest.TestCase):
                 redirect_stdout(StringIO()),
                 redirect_stderr(errors),
             ):
-                result = main(["--output", str(output_path)])
+                result = main(["--output", str(output_path), *args])
             summary_file = (
                 output_path.read_text(encoding="utf-8") if output_path.exists() else None
             )
+        self.create_newscast = create_newscast
+        self.upload_newscast = upload_newscast
         return result, summary_file, errors.getvalue(), send_email
 
     def test_main_summarizes_fewer_than_five_recent_articles(self) -> None:
@@ -333,6 +403,118 @@ class ArticleSummaryTests(unittest.TestCase):
         self.assertEqual(result, 1)
         self.assertIsNone(summary_file)
         self.assertIn("could be read", errors)
+        send_email.assert_not_called()
+
+    def test_main_emails_private_youtube_link_and_attaches_video(self) -> None:
+        now = datetime.now(timezone.utc)
+        articles = [
+            Article(f"Story {index}", f"https://example.com/{index}", "Example", now)
+            for index in range(3)
+        ]
+
+        result, summary_file, _, send_email = self._run_main_with_articles(articles)
+
+        self.assertEqual(result, 0)
+        self.assertIn("NEWSCAST VIDEO (30 seconds)", summary_file)
+        self.assertIn("https://www.youtube.com/shorts/abc123", summary_file)
+        self.assertIn("also attached", summary_file)
+        self.assertIn("Visibility > Public", summary_file)
+        self.assertIn("[Intro] SCRIPT TEXT", summary_file)
+        self.assertNotIn("run ID", summary_file)
+        attachments = send_email.call_args.args[4]
+        self.assertEqual([path.name for path in attachments], ["newscast.mp4"])
+        self.upload_newscast.assert_called_once()
+        passed_articles, passed_summaries = self.create_newscast.call_args.args[:2]
+        self.assertEqual(len(passed_articles), 3)
+        self.assertEqual(passed_summaries[0], "Summary for Story 0.")
+
+    def test_main_still_attaches_video_when_youtube_upload_fails(self) -> None:
+        now = datetime.now(timezone.utc)
+        articles = [
+            Article(f"Story {index}", f"https://example.com/{index}", "Example", now)
+            for index in range(2)
+        ]
+
+        def failed_upload(_newscast):
+            raise RuntimeError("YouTube upload skipped: YOUTUBE_REFRESH_TOKEN not set")
+
+        result, summary_file, errors, send_email = self._run_main_with_articles(
+            articles, upload=failed_upload
+        )
+
+        self.assertEqual(result, 0)
+        self.assertIn("Not on YouTube yet: YouTube upload skipped", summary_file)
+        self.assertIn("also attached", summary_file)
+        self.assertIn("Newscast not uploaded to YouTube", errors)
+        self.assertEqual(len(send_email.call_args.args[4]), 1)
+
+    def test_main_resends_without_attachment_if_brevo_refuses_it(self) -> None:
+        now = datetime.now(timezone.utc)
+        articles = [
+            Article(f"Story {index}", f"https://example.com/{index}", "Example", now)
+            for index in range(2)
+        ]
+
+        def send(text, key, sender, recipients, attachments=()):
+            if attachments:
+                raise RuntimeError("Brevo returned HTTP 400: attachment not allowed")
+            return "message-id"
+
+        result, _, errors, send_email = self._run_main_with_articles(articles, send=send)
+
+        self.assertEqual(result, 0)
+        self.assertEqual(send_email.call_count, 2)
+        self.assertIn("could not be attached", send_email.call_args.args[0])
+        self.assertIn("resending without it", errors)
+
+    def test_main_still_emails_when_newscast_fails(self) -> None:
+        now = datetime.now(timezone.utc)
+        articles = [
+            Article(f"Story {index}", f"https://example.com/{index}", "Example", now)
+            for index in range(2)
+        ]
+
+        def broken(*_args):
+            raise RuntimeError("text-to-speech failed")
+
+        result, summary_file, errors, send_email = self._run_main_with_articles(
+            articles, newscast=broken
+        )
+
+        self.assertEqual(result, 0)
+        self.assertIn("Newscast video: failed (text-to-speech failed)", summary_file)
+        self.assertIn("Could not make the newscast video", errors)
+        send_email.assert_called_once()
+
+    def test_main_skips_newscast_with_one_story_or_no_video_flag(self) -> None:
+        now = datetime.now(timezone.utc)
+        one = [Article("Only", "https://example.com/1", "Example", now)]
+
+        result, summary_file, _, _ = self._run_main_with_articles(one)
+        self.assertEqual(result, 0)
+        self.assertIn("needs two readable stories", summary_file)
+        self.create_newscast.assert_not_called()
+
+        two = one + [Article("Second", "https://example.com/2", "Example", now)]
+        result, summary_file, _, _ = self._run_main_with_articles(two, args=["--no-video"])
+        self.assertEqual(result, 0)
+        self.assertNotIn("NEWSCAST", summary_file)
+        self.create_newscast.assert_not_called()
+
+    def test_main_skip_email_needs_no_brevo_settings(self) -> None:
+        now = datetime.now(timezone.utc)
+        articles = [Article("Story", "https://example.com/1", "Example", now)]
+
+        result, summary_file, _, send_email = self._run_main_with_articles(
+            articles,
+            args=["--skip-email"],
+            BREVO_API_KEY=None,
+            BREVO_SENDER_EMAIL=None,
+            BREVO_RECIPIENT_EMAILS=None,
+        )
+
+        self.assertEqual(result, 0)
+        self.assertIn("Summary for Story.", summary_file)
         send_email.assert_not_called()
 
     def test_main_fails_when_no_articles_are_recent(self) -> None:

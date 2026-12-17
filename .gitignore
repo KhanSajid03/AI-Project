@@ -4,3 +4,6 @@
 __pycache__/
 .venv/
 
+# Newscast video output and the YouTube OAuth client file (a secret)
+newscast/
+client_secret*.json

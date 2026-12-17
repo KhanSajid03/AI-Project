@@ -1,1 +1,4 @@
 anthropic>=2.20.0
+edge-tts>=7.4.2
+imageio-ffmpeg>=0.8.2
+pillow>=13.0.0

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import html
 import ipaddress
 import json
@@ -24,6 +25,8 @@ MAX_ARTICLE_BYTES = 2 * 1024 * 1024
 MAX_ARTICLE_CHARS = 10_000
 DEFAULT_MODEL = "claude-haiku-5-5"
 DEFAULT_OUTPUT = "daily_news_summary.txt"
+DEFAULT_VIDEO_DIR = "newscast"
+MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
 BREVO_SENDER_NAME = "Daily News Digest"
 ENV_FILE = Path(__file__).resolve().with_name(".env")
 
@@ -297,19 +300,30 @@ def parse_email_list(value: str) -> list[str]:
 
 
 def send_summary_email(
-    summary: str, api_key: str, sender: str, recipients: Sequence[str]
+    summary: str,
+    api_key: str,
+    sender: str,
+    recipients: Sequence[str],
+    attachments: Sequence[Path] = (),
 ) -> str:
-    body = json.dumps(
-        {
-            "sender": {
-                "name": BREVO_SENDER_NAME,
-                "email": sender,
-            },
-            "to": [{"email": email} for email in recipients],
-            "subject": "Your Daily Breaking News Summary",
-            "textContent": summary,
-        }
-    ).encode("utf-8")
+    message: dict = {
+        "sender": {
+            "name": BREVO_SENDER_NAME,
+            "email": sender,
+        },
+        "to": [{"email": email} for email in recipients],
+        "subject": "Your Daily Breaking News Summary",
+        "textContent": summary,
+    }
+    if attachments:
+        message["attachment"] = [
+            {
+                "name": path.name,
+                "content": base64.b64encode(path.read_bytes()).decode("ascii"),
+            }
+            for path in attachments
+        ]
+    body = json.dumps(message).encode("utf-8")
     request = urllib.request.Request(
         "https://api.brevo.com/v3/smtp/email",
         data=body,
@@ -339,6 +353,63 @@ def send_summary_email(
     return message_id
 
 
+def create_newscast(articles, summaries, client, model, out_dir: Path, now: datetime):
+    # Imported here so a problem with the video libraries can't stop the digest.
+    from newscast import build_newscast
+
+    return build_newscast(articles, summaries, client, model, out_dir, now)
+
+
+def upload_newscast_private(newscast) -> str:
+    """Upload the video to YouTube as private and return its link.
+
+    Raises RuntimeError when the YouTube settings are missing or the upload fails.
+    """
+    names = ("YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET", "YOUTUBE_REFRESH_TOKEN")
+    credentials = tuple(environ.get(name, "").strip() for name in names)
+    missing = [name for name, value in zip(names, credentials) if not value]
+    if missing:
+        raise RuntimeError(f"YouTube upload skipped: {', '.join(missing)} not set")
+    # Imported here so a YouTube problem can't stop the digest.
+    from publish_youtube import publish
+
+    try:
+        video = publish(newscast.video_path.parent, "private", credentials)
+    except (OSError, ValueError, KeyError) as exc:
+        raise RuntimeError(f"could not upload to YouTube: {exc}") from exc
+    return f"https://www.youtube.com/shorts/{video['id']}"
+
+
+def newscast_email_section(
+    newscast, youtube_url: str | None, youtube_note: str | None, attached: bool
+) -> list[str]:
+    lines = [
+        "=" * 60,
+        f"NEWSCAST VIDEO ({newscast.duration:.0f} seconds) - waiting for your review",
+        "=" * 60,
+    ]
+    if youtube_url:
+        lines.append(
+            f"Watch it on YouTube (private; sign in as the channel): {youtube_url}"
+        )
+    elif youtube_note:
+        lines.append(f"Not on YouTube yet: {youtube_note}")
+    if attached:
+        lines.append(f"The video is also attached to this email ({newscast.video_path.name}).")
+    lines += [
+        "",
+        "To post it: YouTube Studio > Content > the video > Visibility > Public.",
+        "If it shows 'Locked (private)', upload the attached file by hand "
+        "(Create > Upload videos) and answer Yes to 'Altered or synthetic content'.",
+        "If it has a mistake, leave it private (or delete it); nothing is public "
+        "until you change it.",
+        "",
+        "Script:",
+        newscast.script.to_text(),
+    ]
+    return lines + [""]
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
@@ -362,6 +433,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=DEFAULT_OUTPUT,
         help=f"plain-text summary output path (default: {DEFAULT_OUTPUT})",
     )
+    parser.add_argument(
+        "--video-dir",
+        default=DEFAULT_VIDEO_DIR,
+        help=f"folder for the newscast video and its files (default: {DEFAULT_VIDEO_DIR})",
+    )
+    parser.add_argument(
+        "--no-video",
+        action="store_true",
+        help="skip making the 30-second newscast video",
+    )
+    parser.add_argument(
+        "--skip-email",
+        action="store_true",
+        help="write the files but do not send the email (for local testing)",
+    )
     args = parser.parse_args(argv)
     if args.hours < 1:
         parser.error("--hours must be at least 1")
@@ -384,21 +470,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 1
     brevo_api_key = environ.get("BREVO_API_KEY")
-    if not brevo_api_key:
+    if not brevo_api_key and not args.skip_email:
         print(
             f"BREVO_API_KEY is not set. Add it to {ENV_FILE} or the environment.",
             file=sys.stderr,
         )
         return 1
     sender_email = environ.get("BREVO_SENDER_EMAIL", "").strip()
-    if not sender_email:
+    if not sender_email and not args.skip_email:
         print(
             f"BREVO_SENDER_EMAIL is not set. Add it to {ENV_FILE} or the environment.",
             file=sys.stderr,
         )
         return 1
     recipient_emails = parse_email_list(environ.get("BREVO_RECIPIENT_EMAILS", ""))
-    if not recipient_emails:
+    if not recipient_emails and not args.skip_email:
         print(
             "BREVO_RECIPIENT_EMAILS is not set. Add a comma-separated list to "
             f"{ENV_FILE} or the environment.",
@@ -483,6 +569,36 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "",
             ]
         )
+
+    newscast = None
+    youtube_url: str | None = None
+    attachments: list[Path] = []
+    if args.no_video:
+        pass
+    elif len(articles) < 2:
+        output_lines += ["Newscast video: skipped (it needs two readable stories).", ""]
+    else:
+        # The video is a bonus: any failure here must not stop the digest email.
+        try:
+            newscast = create_newscast(
+                articles, summaries, client, model, Path(args.video_dir), now
+            )
+        except Exception as exc:  # noqa: BLE001 - TTS, ffmpeg, Claude, imaging, ...
+            print(f"Could not make the newscast video: {exc}", file=sys.stderr)
+            output_lines += [f"Newscast video: failed ({exc}).", ""]
+        else:
+            youtube_note = None
+            try:
+                youtube_url = upload_newscast_private(newscast)
+            except RuntimeError as exc:
+                youtube_note = str(exc)
+                print(f"Newscast not uploaded to YouTube: {exc}", file=sys.stderr)
+            if newscast.video_path.stat().st_size <= MAX_ATTACHMENT_BYTES:
+                attachments = [newscast.video_path]
+            output_lines += newscast_email_section(
+                newscast, youtube_url, youtube_note, attached=bool(attachments)
+            )
+
     output_path = Path(args.output)
     try:
         output_path.write_text("\n".join(output_lines), encoding="utf-8")
@@ -490,13 +606,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Could not write summary file {output_path}: {exc}", file=sys.stderr)
         return 1
 
-    try:
-        message_id = send_summary_email(
-            "\n".join(output_lines), brevo_api_key, sender_email, recipient_emails
-        )
-    except RuntimeError as exc:
-        print(f"Could not email the summary through Brevo: {exc}", file=sys.stderr)
-        return 1
+    message_id = None
+    if not args.skip_email:
+        summary_text = "\n".join(output_lines)
+        try:
+            message_id = send_summary_email(
+                summary_text, brevo_api_key, sender_email, recipient_emails, attachments
+            )
+        except RuntimeError as exc:
+            if not attachments:
+                print(f"Could not email the summary through Brevo: {exc}", file=sys.stderr)
+                return 1
+            # The digest matters more than the attachment: resend without it.
+            print(f"Brevo refused the video attachment ({exc}); resending without it.",
+                  file=sys.stderr)
+            summary_text += "\n(The video could not be attached to this email.)\n"
+            try:
+                message_id = send_summary_email(
+                    summary_text, brevo_api_key, sender_email, recipient_emails
+                )
+            except RuntimeError as retry_exc:
+                print(f"Could not email the summary through Brevo: {retry_exc}",
+                      file=sys.stderr)
+                return 1
 
     print(
         f"{len(articles)} U.S. breaking news article(s) from the last "
@@ -512,10 +644,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"({article.source}, {article.published.isoformat()})"
         )
     print(f"\nWrote article summaries to {output_path.resolve()}")
-    print(
-        f"Emailed the summary to {len(recipient_emails)} recipient(s) "
-        f"(message ID: {message_id})"
-    )
+    if newscast is not None:
+        print(
+            f"Wrote the {newscast.duration:.0f}-second newscast video to "
+            f"{newscast.video_path.resolve()}"
+        )
+    if youtube_url:
+        print(f"Uploaded it to YouTube as private: {youtube_url}")
+    if message_id is None:
+        print("Skipped the email (--skip-email).")
+    else:
+        print(
+            f"Emailed the summary to {len(recipient_emails)} recipient(s) "
+            f"(message ID: {message_id})"
+        )
     return 0
 
 
